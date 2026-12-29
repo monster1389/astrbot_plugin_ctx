@@ -15,6 +15,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from .ctx.collector import ContextCollector
 from .ctx.context_service import ContextService
 from .ctx.renderer import (
+    render_auto_compact_notice,
     render_context,
     render_manual_compact_result,
     render_status,
@@ -82,7 +83,6 @@ class AstrBotPluginCtx(Star):
             context=context,
             store=self.store,
             astrbot_db_path=resolved_astrbot_db,
-            notify_auto_compact=self.notify_auto_compact,
         )
         self.service = ContextService(
             context=context,
@@ -144,7 +144,20 @@ class AstrBotPluginCtx(Star):
         """
         umo = event.unified_msg_origin
         self.collector.mark_turn_finished(umo)
-        await self.collector.sync_session(umo, notify=True)
+        new_compactions = await self.collector.sync_session(umo)
+        if not self.notify_auto_compact:
+            return
+        auto_records = [r for r in new_compactions if r.trigger == "auto"]
+        if not auto_records:
+            return
+        locale = await self.context.get_locale(umo)
+        for record in auto_records:
+            text = render_auto_compact_notice(
+                record.tokens_before,
+                record.tokens_after,
+                locale=locale,
+            )
+            await self.context.send_message(umo, MessageChain().message(text))
 
     @filter.command("ctx")
     async def ctx(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
@@ -171,8 +184,7 @@ class AstrBotPluginCtx(Star):
             if not self._can_read(event):
                 yield event.plain_result(t("err_permission_denied", locale=locale))
                 return
-            await self.collector.sync_session(umo, notify=False)
-            state = await self.service.get_session_state(umo)
+            state = await self.service.get_status(umo)
             if state is None:
                 yield event.plain_result(t("err_no_conversation", locale=locale))
                 return
@@ -197,19 +209,17 @@ class AstrBotPluginCtx(Star):
                     t("err_unknown_window", locale=locale, window=window)
                 )
                 return
-            await self.collector.sync_session(umo, notify=False)
-            state = await self.service.get_session_state(umo)
-            if state is None:
+            usage_result = await self.service.get_usage(umo, window)
+            if usage_result is None:
                 yield event.plain_result(t("err_no_conversation", locale=locale))
                 return
-            summary = self.store.query_usage(umo, window, cid=state.cid)
             yield event.plain_result(
                 render_usage(
-                    summary,
-                    model=state.model,
-                    current_tokens=state.token_usage,
-                    max_context_tokens=state.max_context_tokens,
-                    compact_threshold=state.compact_threshold,
+                    usage_result.summary,
+                    model=usage_result.state.model,
+                    current_tokens=usage_result.state.token_usage,
+                    max_context_tokens=usage_result.state.max_context_tokens,
+                    compact_threshold=usage_result.state.compact_threshold,
                     locale=locale,
                 )
             )
@@ -219,7 +229,6 @@ class AstrBotPluginCtx(Star):
             if not self._can_read(event):
                 yield event.plain_result(t("err_permission_denied", locale=locale))
                 return
-            await self.collector.sync_session(umo, notify=False)
             breakdown = await self.service.get_breakdown(umo)
             if breakdown is None:
                 yield event.plain_result(t("err_no_conversation", locale=locale))
@@ -231,7 +240,6 @@ class AstrBotPluginCtx(Star):
             if not event.is_admin():
                 yield event.plain_result(t("err_permission_denied", locale=locale))
                 return
-            await self.collector.sync_session(umo, notify=False)
 
             async def _notify_starting() -> None:
                 text = t("manual_compact_starting", locale=locale)

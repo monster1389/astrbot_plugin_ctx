@@ -1,4 +1,4 @@
-"""上下文服务层：统一收口活跃上下文读取与带并发保护的原生手动压缩。"""
+"""上下文服务层：统一收口同步、状态查询、用量统计、构成拆解与原生手动压缩。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from astrbot.core.agent.context.compressor import LLMSummaryCompressor
 from astrbot.core.agent.context.token_counter import EstimateTokenCounter
-from astrbot.core.agent.message import Message, dump_messages
+from astrbot.core.agent.message import dump_messages
 from astrbot.core.agent.response import AgentResponse
 from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
 from astrbot.core.astr_agent_runtime.main_agent.providers import (
@@ -22,9 +22,10 @@ from .analyzer import (
     DEFAULT_COMPACT_THRESHOLD,
     ContextBreakdown,
     analyze_context,
+    coerce_messages,
 )
 from .collector import ContextCollector, resolve_max_context_tokens
-from .store import CompactionRecord, UsageStore, current_unix_ts
+from .store import CompactionRecord, UsageStore, UsageSummary, current_unix_ts
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,14 @@ class SessionContextState:
 
 
 @dataclass(frozen=True)
+class SessionUsageResult:
+    """包含当前上下文状态与选定窗口汇总指标的查询结果。"""
+
+    state: SessionContextState
+    summary: UsageSummary
+
+
+@dataclass(frozen=True)
 class ManualCompactResult:
     """手动压缩执行结果。"""
 
@@ -55,7 +64,7 @@ class ManualCompactResult:
 
 
 class ContextService:
-    """与命令入口解耦的上下文读取与手动压缩服务。"""
+    """与前端入口解耦的统一上下文应用服务。"""
 
     def __init__(
         self,
@@ -69,7 +78,7 @@ class ContextService:
         Args:
             context: AstrBot Context 对象。
             store: 插件独立统计库。
-            collector: 上下文采集器，用于读取前缀快照与活跃态检测。
+            collector: 上下文采集器，负责数据同步、前缀快照与活跃态检测。
         """
         self.context = context
         self.store = store
@@ -83,15 +92,12 @@ class ContextService:
             self._session_locks[umo] = lock
         return lock
 
-    async def get_session_state(self, umo: str) -> SessionContextState | None:
-        """读取指定会话当前的活跃上下文与模型参数。
-
-        Args:
-            umo: 会话标识。
-
-        Returns:
-            存在活跃对话时返回 SessionContextState，否则返回 None。
-        """
+    async def _load_session_state(
+        self,
+        umo: str,
+        *,
+        build_config: MainAgentBuildConfig | None = None,
+    ) -> SessionContextState | None:
         cid = await self.context.conversations.get_curr_conversation_id(umo)
         if not cid:
             return None
@@ -102,10 +108,12 @@ class ContextService:
         record, snapshot = loaded
 
         provider = await self.context.get_using_provider_async(umo=umo)
-        build_config = MainAgentBuildConfig.from_config(
-            self.context.get_config(umo=umo)
+        resolved_cfg = (
+            build_config
+            if build_config is not None
+            else MainAgentBuildConfig.from_config(self.context.get_config(umo=umo))
         )
-        max_tokens = resolve_max_context_tokens(provider, build_config)
+        max_tokens = resolve_max_context_tokens(provider, resolved_cfg)
         provider_cfg = getattr(provider, "provider_config", None) or {}
         provider_id = str(provider_cfg.get("id") or "")
         model_name = provider.get_model() if hasattr(provider, "get_model") else ""
@@ -127,8 +135,41 @@ class ContextService:
             head_seq=snapshot.revision.head_seq,
         )
 
+    async def get_status(self, umo: str) -> SessionContextState | None:
+        """同步并读取指定会话当前的活跃上下文状态。
+
+        Args:
+            umo: 会话标识。
+
+        Returns:
+            存在活跃对话时返回 SessionContextState，否则返回 None。
+        """
+        await self.collector.sync_session(umo)
+        return await self._load_session_state(umo)
+
+    async def get_usage(
+        self,
+        umo: str,
+        window: str,
+    ) -> SessionUsageResult | None:
+        """同步并查询指定会话的上下文状态与窗口 Token 统计。
+
+        Args:
+            umo: 会话标识。
+            window: 统计窗口，支持 cycle / today / week / all。
+
+        Returns:
+            存在活跃对话时返回 SessionUsageResult，否则返回 None。
+        """
+        await self.collector.sync_session(umo)
+        state = await self._load_session_state(umo)
+        if state is None:
+            return None
+        summary = self.store.query_usage(umo, window, cid=state.cid)
+        return SessionUsageResult(state=state, summary=summary)
+
     async def get_breakdown(self, umo: str) -> ContextBreakdown | None:
-        """生成当前会话校准后的活跃上下文拆解结果。
+        """同步并生成当前会话校准后的活跃上下文拆解结果。
 
         Args:
             umo: 会话标识。
@@ -136,7 +177,8 @@ class ContextService:
         Returns:
             存在活跃对话时返回 ContextBreakdown，否则返回 None。
         """
-        state = await self.get_session_state(umo)
+        await self.collector.sync_session(umo)
+        state = await self._load_session_state(umo)
         if state is None:
             return None
         prefix_snapshot = self.collector.get_prefix_snapshot(umo)
@@ -156,7 +198,7 @@ class ContextService:
         focus: str = "",
         on_start: Callable[[], Awaitable[None]] | None = None,
     ) -> ManualCompactResult:
-        """在并发守卫与乐观锁保护下执行原生 LLM 手动压缩。
+        """在同步、并发守卫与乐观锁保护下执行原生 LLM 手动压缩。
 
         Args:
             umo: 会话标识。
@@ -180,15 +222,12 @@ class ContextService:
             if self.collector.is_session_busy(umo):
                 return ManualCompactResult(status="busy")
 
-            state = await self.get_session_state(umo)
+            await self.collector.sync_session(umo)
+            state = await self._load_session_state(umo, build_config=build_config)
             if state is None:
                 return ManualCompactResult(status="no_conversation")
 
-            parsed_messages = [
-                Message.model_validate(item)
-                for item in state.messages
-                if isinstance(item, dict) and item.get("role")
-            ]
+            parsed_messages = coerce_messages(state.messages)
             if not parsed_messages:
                 return ManualCompactResult(
                     status="noop",

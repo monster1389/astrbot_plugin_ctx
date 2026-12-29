@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -444,8 +445,6 @@ async def test_default_ctx_usage_windows_and_source_isolation(tmp_path: Path) ->
         astrbot_db_path=astrbot_db,
     )
     await plugin.initialize()
-    if plugin.collector._backfill_task is not None:
-        await plugin.collector._backfill_task
 
     status_out = await _run_ctx(plugin, umo, "/ctx")
     assert "deepseek-flash · 20.0k / 200.0k (10.0%)" in status_out
@@ -592,16 +591,20 @@ async def test_context_grid_persistence_cold_start_and_skills_like(
     assert "Skills:" in full_out
     assert "Compaction summary:" in full_out
     assert all(not line.startswith("  - ") for line in full_out.splitlines())
-    full_breakdown = await restarted_plugin.service.get_breakdown(umo)
-    assert full_breakdown is not None
-    assert full_breakdown.total_tokens == 100_000
-    assert full_breakdown.mcp_tools_tokens > 0
+    assert "MCP tools: 0 (" not in full_out
+    full_match = re.search(r"Built-in / Plugin tools: ([0-9.]+)([kM]?)", full_out)
+    assert full_match is not None
+    full_val = float(full_match.group(1)) * (1000 if full_match.group(2) == "k" else 1)
 
     context.tool_schema_mode = "skills_like"
     await restarted_plugin.on_llm_request(FakeEvent(umo, "hi"), req)
-    light_breakdown = await restarted_plugin.service.get_breakdown(umo)
-    assert light_breakdown is not None
-    assert light_breakdown.builtin_tools_tokens < full_breakdown.builtin_tools_tokens
+    light_out = await _run_ctx(restarted_plugin, umo, "/ctx context")
+    light_match = re.search(r"Built-in / Plugin tools: ([0-9.]+)([kM]?)", light_out)
+    assert light_match is not None
+    light_val = float(light_match.group(1)) * (
+        1000 if light_match.group(2) == "k" else 1
+    )
+    assert light_val < full_val
 
 
 @pytest.mark.asyncio
@@ -757,6 +760,7 @@ async def test_manual_compact_guards_focus_and_atomic_writeback(
         {"role": "assistant", "content": "这是第二轮索引回滚方案。" * 30},
         {"role": "user", "content": "第三轮确认最终上线步骤。"},
         {"role": "assistant", "content": "已确认上线检查清单。"},
+        {"role": "user", "content": "temporary injected text", "_no_save": True},
     ]
     conv_store = FakeConversationStore(
         conversations={
@@ -814,6 +818,9 @@ async def test_manual_compact_guards_focus_and_atomic_writeback(
     last_msg = provider.received_contexts[-1][-1]
     summary_prompt = str(last_msg["content"] if isinstance(last_msg, dict) else last_msg.content)
     assert "保留数据库迁移方案" in summary_prompt
+    assert all(
+        "temporary injected text" not in str(m) for m in provider.received_contexts[-1]
+    )
     after_status = await _run_ctx(plugin, umo, "/ctx")
     assert "80.0k /" not in after_status
 

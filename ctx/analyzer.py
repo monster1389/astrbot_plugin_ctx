@@ -203,7 +203,15 @@ def _scale_buckets(raw_values: list[int], target_total: int) -> list[int]:
     return floored
 
 
-def _coerce_messages(raw_messages: Sequence[dict[str, Any] | Message]) -> list[Message]:
+def coerce_messages(raw_messages: Sequence[dict[str, Any] | Message]) -> list[Message]:
+    """过滤临时 _no_save 消息并规范化为 Message 列表。
+
+    Args:
+        raw_messages: 原始消息列表，支持字典或 Message 对象。
+
+    Returns:
+        不含 _no_save 临时消息的 Message 列表。
+    """
     result: list[Message] = []
     for item in raw_messages:
         if isinstance(item, Message):
@@ -238,7 +246,7 @@ def analyze_context(
         包含分类统计与逐条消息索引的 ContextBreakdown。
     """
     counter = EstimateTokenCounter()
-    messages = _coerce_messages(raw_messages)
+    messages = coerce_messages(raw_messages)
     rounds = split_into_rounds(messages)
 
     inline_system_tokens = 0

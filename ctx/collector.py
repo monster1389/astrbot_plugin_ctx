@@ -1,19 +1,21 @@
-"""采集层：只读前缀快照、增量同步触发、活跃态追踪与自动压缩提醒。"""
+"""采集层：只读前缀快照、data_v4.db 增量同步与活跃态追踪。"""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.event import MessageChain
+from astrbot.core.agent.context.token_counter import EstimateTokenCounter
 from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
 from astrbot.core.utils.llm_metadata import LLM_METADATAS
 
-from .analyzer import estimate_prefix_snapshot
-from .renderer import render_auto_compact_notice
-from .store import CompactionRecord, PrefixSnapshot, UsageStore
+from .analyzer import coerce_messages, estimate_prefix_snapshot
+from .store import CompactionRecord, LLMCallRecord, PrefixSnapshot, UsageStore
 
 
 def resolve_max_context_tokens(
@@ -42,8 +44,50 @@ def resolve_max_context_tokens(
     return int(build_config.fallback_max_context_tokens)
 
 
+def _parse_utc_timestamp(raw: Any) -> int:
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    text = str(raw).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp())
+
+
+def _estimate_rebased_tokens(raw_messages: Any) -> int:
+    if not isinstance(raw_messages, list):
+        return 0
+    unwrapped = [
+        item["message"] if isinstance(item, dict) and "message" in item else item
+        for item in raw_messages
+    ]
+    parsed = coerce_messages(unwrapped)
+    if not parsed:
+        return 0
+    return EstimateTokenCounter().count_tokens(parsed)
+
+
+def _find_next_input_tokens(
+    parsed_events: list[tuple[int, str, str, dict[str, Any], int]],
+    start_idx: int,
+) -> int | None:
+    for _seq, _ev_id, ev_type, payload, _ev_ts in parsed_events[start_idx:]:
+        if ev_type == "context.rebased":
+            return None
+        if ev_type != "message.appended":
+            continue
+        if payload.get("purpose") == "compaction":
+            continue
+        usage = payload.get("usage")
+        if isinstance(usage, dict) and usage.get("input_tokens"):
+            return int(usage["input_tokens"])
+    return None
+
+
 class ContextCollector:
-    """负责前缀快照只读采集、增量同步与原生自动压缩提醒。"""
+    """负责只读前缀快照、AstrBot 事件库增量同步与会话活跃态追踪。"""
 
     def __init__(
         self,
@@ -51,7 +95,6 @@ class ContextCollector:
         context: Any,
         store: UsageStore,
         astrbot_db_path: Path,
-        notify_auto_compact: bool,
     ) -> None:
         """初始化采集器。
 
@@ -59,12 +102,10 @@ class ContextCollector:
             context: AstrBot Context 对象。
             store: 插件独立统计库。
             astrbot_db_path: AstrBot 核心 data_v4.db 路径。
-            notify_auto_compact: 观测到原生自动压缩时是否发送聊天提醒。
         """
         self.context = context
         self.store = store
         self.astrbot_db_path = astrbot_db_path
-        self.notify_auto_compact = notify_auto_compact
         self._prefix_cache: dict[str, PrefixSnapshot] = {}
         self._active_turns: dict[str, int] = {}
         self._backfill_task: asyncio.Task[list[CompactionRecord]] | None = None
@@ -170,14 +211,12 @@ class ContextCollector:
         umo: str,
         *,
         cid: str | None = None,
-        notify: bool = False,
     ) -> list[CompactionRecord]:
-        """按水位线增量同步指定会话的数据，并在需要时发送自动压缩提醒。
+        """按水位线增量同步指定会话的数据，返回新增压缩记录。
 
         Args:
             umo: 会话标识。
             cid: 可选对话 ID。
-            notify: 是否对新增的原生自动压缩事件发送聊天提醒。
 
         Returns:
             本次同步中新增入库的压缩记录列表。
@@ -185,25 +224,250 @@ class ContextCollector:
         if not self.astrbot_db_path.exists():
             return []
         limits = self._collect_context_limits(umo=umo)
-        new_compactions = await asyncio.to_thread(
-            self.store.sync_from_astrbot_db,
-            self.astrbot_db_path,
+        return await asyncio.to_thread(
+            self.sync_from_astrbot_db,
             umo=umo,
             cid=cid,
             context_limits=limits,
         )
-        if notify and self.notify_auto_compact:
-            locale = await self.context.get_locale(umo)
-            for record in new_compactions:
-                if record.trigger != "auto":
-                    continue
-                text = render_auto_compact_notice(
-                    record.tokens_before,
-                    record.tokens_after,
-                    locale=locale,
+
+    def sync_from_astrbot_db(
+        self,
+        *,
+        umo: str | None = None,
+        cid: str | None = None,
+        context_limits: dict[str, int] | None = None,
+    ) -> list[CompactionRecord]:
+        """只读扫描 AstrBot `data_v4.db` 并将新增事件翻译写入统计库。
+
+        Args:
+            umo: 仅同步该会话标识下的对话；为 None 时不按会话过滤。
+            cid: 仅同步该对话 ID；为 None 时不按对话过滤。
+            context_limits: 可选 provider_id 到上下文上限的映射表。
+
+        Returns:
+            本次同步中新增入库的压缩事件列表。
+        """
+        if not self.astrbot_db_path.exists():
+            raise FileNotFoundError(
+                f"AstrBot database not found: {self.astrbot_db_path}"
+            )
+
+        limits = context_limits or {}
+        src_uri = f"file:{self.astrbot_db_path}?mode=ro"
+        src = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+        src.row_factory = sqlite3.Row
+        try:
+            conversations = self._load_source_conversations(src, umo=umo, cid=cid)
+            if not conversations:
+                return []
+
+            new_compactions: list[CompactionRecord] = []
+            for conv in conversations:
+                conv_ref = int(conv["id"])
+                conv_cid = str(conv["conversation_id"])
+                conv_umo = str(conv["umo"])
+                compactions = self._sync_single_conversation(
+                    src,
+                    conv_ref=conv_ref,
+                    cid=conv_cid,
+                    umo=conv_umo,
+                    context_limits=limits,
                 )
-                await self.context.send_message(umo, MessageChain().message(text))
-        return new_compactions
+                new_compactions.extend(compactions)
+            return new_compactions
+        finally:
+            src.close()
+
+    def _load_source_conversations(
+        self,
+        src: sqlite3.Connection,
+        *,
+        umo: str | None,
+        cid: str | None,
+    ) -> list[sqlite3.Row]:
+        if cid is not None:
+            return src.execute(
+                """
+                SELECT id, conversation_id, umo
+                FROM conversations_v3
+                WHERE conversation_id = ?
+                """,
+                (cid,),
+            ).fetchall()
+        if umo is not None:
+            return src.execute(
+                """
+                SELECT id, conversation_id, umo
+                FROM conversations_v3
+                WHERE umo = ?
+                """,
+                (umo,),
+            ).fetchall()
+        return src.execute(
+            "SELECT id, conversation_id, umo FROM conversations_v3"
+        ).fetchall()
+
+    def _sync_single_conversation(
+        self,
+        src: sqlite3.Connection,
+        *,
+        conv_ref: int,
+        cid: str,
+        umo: str,
+        context_limits: dict[str, int],
+    ) -> list[CompactionRecord]:
+        last_seq = self.store.get_sync_watermark(conv_ref)
+        events = src.execute(
+            """
+            SELECT seq, event_id, type, payload, created_at
+            FROM conversation_events
+            WHERE conversation_ref = ?
+              AND seq > ?
+              AND type IN ('turn.started', 'message.appended', 'context.rebased')
+            ORDER BY seq ASC
+            """,
+            (conv_ref, last_seq),
+        ).fetchall()
+        if not events:
+            return []
+
+        parsed_events: list[tuple[int, str, str, dict[str, Any], int]] = []
+        turn_kinds: dict[str, str] = {}
+        missing_turns: set[str] = set()
+        max_seq = last_seq
+
+        for row in events:
+            seq = int(row["seq"])
+            if seq > max_seq:
+                max_seq = seq
+            raw_payload = row["payload"]
+            payload = (
+                json.loads(raw_payload)
+                if isinstance(raw_payload, str)
+                else (raw_payload or {})
+            )
+            ev_type = str(row["type"])
+            ev_id = str(row["event_id"])
+            ev_ts = _parse_utc_timestamp(row["created_at"])
+            parsed_events.append((seq, ev_id, ev_type, payload, ev_ts))
+
+            if ev_type == "turn.started":
+                trigger = payload.get("trigger") or {}
+                turn_kinds[ev_id] = str(trigger.get("kind") or "agent")
+            elif ev_type == "message.appended":
+                turn_id = payload.get("turn_id")
+                if isinstance(turn_id, str) and turn_id not in turn_kinds:
+                    missing_turns.add(turn_id)
+
+        if missing_turns:
+            placeholders = ",".join("?" for _ in missing_turns)
+            extra_rows = src.execute(
+                f"""
+                SELECT event_id, payload
+                FROM conversation_events
+                WHERE conversation_ref = ?
+                  AND type = 'turn.started'
+                  AND event_id IN ({placeholders})
+                """,
+                (conv_ref, *missing_turns),
+            ).fetchall()
+            for extra in extra_rows:
+                raw_extra = extra["payload"]
+                extra_payload = (
+                    json.loads(raw_extra)
+                    if isinstance(raw_extra, str)
+                    else (raw_extra or {})
+                )
+                trigger = extra_payload.get("trigger") or {}
+                turn_kinds[str(extra["event_id"])] = str(trigger.get("kind") or "agent")
+
+        last_non_compaction_input = self.store.get_latest_input_tokens(cid)
+        last_summary_usage: dict[str, int] | None = None
+        calls: list[LLMCallRecord] = []
+        compactions: list[CompactionRecord] = []
+
+        for idx, (_seq, ev_id, ev_type, payload, ev_ts) in enumerate(parsed_events):
+            if ev_type == "message.appended":
+                usage = payload.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                input_tokens = int(usage.get("input_tokens") or 0)
+                cached_tokens = int(usage.get("cached_input_tokens") or 0)
+                output_tokens = int(usage.get("output_tokens") or 0)
+                if input_tokens == 0 and cached_tokens == 0 and output_tokens == 0:
+                    continue
+
+                if payload.get("purpose") == "compaction":
+                    source = "compaction"
+                    last_summary_usage = {
+                        "input_tokens": input_tokens,
+                        "cached_input_tokens": cached_tokens,
+                        "output_tokens": output_tokens,
+                    }
+                else:
+                    turn_id = payload.get("turn_id")
+                    kind = turn_kinds.get(str(turn_id), "agent") if turn_id else "agent"
+                    source = "cron" if kind == "cron" else "user"
+                    last_non_compaction_input = input_tokens
+
+                provider_id = str(payload.get("provider_id") or "")
+                calls.append(
+                    LLMCallRecord(
+                        event_id=ev_id,
+                        ts=ev_ts,
+                        umo=umo,
+                        cid=cid,
+                        source=source,
+                        provider_id=provider_id,
+                        model=str(payload.get("model") or ""),
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_tokens,
+                        output_tokens=output_tokens,
+                        context_limit=int(context_limits.get(provider_id, 0)),
+                    )
+                )
+            elif ev_type == "context.rebased":
+                if payload.get("reason") != "compaction":
+                    continue
+                trigger = "manual" if payload.get("origin") == "plugin" else "auto"
+                tokens_after = _find_next_input_tokens(parsed_events, idx + 1)
+                if tokens_after is None:
+                    tokens_after = _estimate_rebased_tokens(payload.get("messages"))
+                compactions.append(
+                    CompactionRecord(
+                        event_id=ev_id,
+                        ts=ev_ts,
+                        umo=umo,
+                        cid=cid,
+                        trigger=trigger,
+                        tokens_before=last_non_compaction_input,
+                        tokens_after=tokens_after,
+                        summary_input_tokens=(
+                            last_summary_usage["input_tokens"]
+                            if last_summary_usage is not None
+                            else None
+                        ),
+                        summary_cached_tokens=(
+                            last_summary_usage["cached_input_tokens"]
+                            if last_summary_usage is not None
+                            else None
+                        ),
+                        summary_output_tokens=(
+                            last_summary_usage["output_tokens"]
+                            if last_summary_usage is not None
+                            else None
+                        ),
+                    )
+                )
+                last_summary_usage = None
+
+        return self.store.apply_sync_batch(
+            conversation_ref=conv_ref,
+            last_seq=max_seq,
+            calls=calls,
+            compactions=compactions,
+        )
 
     def start_backfill_if_empty(self) -> asyncio.Task[list[CompactionRecord]] | None:
         """在统计库为空时启动一次后台异步历史回填。
@@ -220,8 +484,7 @@ class ContextCollector:
 
         async def _run_backfill() -> list[CompactionRecord]:
             records = await asyncio.to_thread(
-                self.store.sync_from_astrbot_db,
-                self.astrbot_db_path,
+                self.sync_from_astrbot_db,
                 context_limits=limits,
             )
             logger.info(

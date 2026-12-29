@@ -1,6 +1,6 @@
 {
   "allow_non_admin_read": {
-    "description": "允许普通成员使用 /ctx usage 与 /ctx context（/ctx compact 始终仅限管理员）",
+    "description": "允许普通成员使用 /ctx、/ctx usage 与 /ctx context（/ctx compact 始终仅限管理员）",
     "type": "bool",
     "default": false
   },
