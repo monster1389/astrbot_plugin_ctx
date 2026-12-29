@@ -1,0 +1,12 @@
+{
+  "allow_non_admin_read": {
+    "description": "允许普通成员使用 /ctx usage 与 /ctx context（/ctx compact 始终仅限管理员）",
+    "type": "bool",
+    "default": false
+  },
+  "notify_auto_compact": {
+    "description": "观测到原生自动压缩完成时，向当前会话发送简短提示",
+    "type": "bool",
+    "default": true
+  }
+}
